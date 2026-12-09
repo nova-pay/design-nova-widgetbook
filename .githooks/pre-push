@@ -1,0 +1,133 @@
+#!/bin/sh
+# .githooks/pre-push — refuse a push that adds a secret (TECH-25169).
+#
+# This repository has no Go code, so it gets only the secrets gate of the fleet
+# hook (nova-pay/backend-template .githooks/pre-push, section 0), copied byte for
+# byte. Change it there and sweep. It runs Gitleaks on the commits the push sends
+# and refuses the push on a finding, and also when Gitleaks is missing or fails.
+#
+# INSTALL     git config core.hooksPath .githooks   (or `nova hooks enable`)
+# GITLEAKS    brew install gitleaks
+# KNOBS       GITLEAKS_BIN=<path>   the gitleaks to run (default: PATH)
+#             NOVA_SKIP_HOOKS=1     skip this hook entirely
+#             git push --no-verify  skip all hooks
+# The Secret Scan check on the PR runs either way.
+
+set -u
+
+[ "${NOVA_SKIP_HOOKS:-0}" = "1" ] && exit 0
+
+STDIN_BUF=''
+[ -t 0 ] || STDIN_BUF=$(cat)
+
+# ── 0. secrets: refuse a push that adds a secret (TECH-25169) ───────────────
+# The one BLOCKING gate, in every mode, and the one gate that fails CLOSED: a
+# missing or broken Gitleaks, or a range it cannot resolve, refuses the push. A
+# secret that reaches GitHub has leaked and must be rotated, so a warning after
+# the push is too late. It runs before the delegation below and before the
+# go.mod scope, so every push of every repo that carries this hook gets it.
+# Escape hatches: NOVA_SKIP_HOOKS=1 and `git push --no-verify`. The Secret Scan
+# check on the PR still runs.
+#
+# It scans what no remote has yet (`<new tip> --not --remotes`), for a new
+# branch and an update alike. `<old>..<new>` would also scan the commits a merge
+# or a rebase brings in from main, written and pushed by other people, and an
+# old tip this clone never fetched would not resolve at all.
+#
+# The policy below is a copy of nova-pay/required-workflows
+# .github/actions/secret-scan/policy.toml, which the CI gate uses: change both.
+# The pushed commit's .gitleaks.toml and .gitleaksignore add to it, as in CI
+# (Gitleaks also reads an uncommitted ./.gitleaksignore: commit it, or CI fails).
+secrets_gate() {
+  _gl=${GITLEAKS_BIN:-gitleaks}
+  _repo=$(printf '%s' "${1:-}" | sed -e 's#/*$##' -e 's#\.git$##' -e 's#.*/##')
+  [ -n "$_repo" ] || _repo=$(basename "$(git rev-parse --show-toplevel 2>/dev/null || echo unknown)")
+  _refuse() {
+    printf 'NOVA-PREPUSH: FAIL gate=secrets blocking=1 reason=%s\n' "$1" >&2
+    _rc=1
+  }
+  _summary() {
+    printf 'NOVA-PREPUSH: SUMMARY repo=%s sha=%.8s mode=%s verdict=refused blocking=1 advisory=0\n' \
+      "$_repo" "$(git rev-parse HEAD 2>/dev/null || echo -)" "${NOVA_HOOK_MODE:-warn}" >&2
+  }
+  _rc=0
+  if ! command -v "$_gl" >/dev/null 2>&1; then
+    printf 'nova: secrets gate: gitleaks is not installed or not on PATH, so this push is refused.\n' >&2
+    if grep -q '^GITLEAKS_VERSION' "$(git rev-parse --show-toplevel 2>/dev/null)/Makefile" 2>/dev/null; then
+      printf '      Install it with `make tools` or `brew install gitleaks`, then push again.\n' >&2
+    else
+      printf '      Install it with `brew install gitleaks` (Linux: https://github.com/gitleaks/gitleaks/releases), then push again.\n' >&2
+    fi
+    _refuse gitleaks-missing
+    _summary
+    return 1
+  fi
+  _tmp=$(mktemp -d) || { _refuse tmpdir; _summary; return 1; }
+  _zero=0000000000000000000000000000000000000000
+  while read -r _lref _lsha _rref _rsha || [ -n "${_lsha:-}" ]; do
+    [ -n "${_lsha:-}" ] || continue
+    [ "$_lsha" = "$_zero" ] && continue                 # deletion: nothing to scan
+    if ! git rev-list --quiet "$_lsha" --not --remotes 2>/dev/null; then
+      printf 'nova: secrets gate: cannot list the commits of %s, so this push is refused.\n' "$_lref" >&2
+      _refuse range-unresolved; continue
+    fi
+    # The config and ignore list come from the pushed commit, not the working tree.
+    _cfg=$_tmp/policy.toml
+    if git cat-file -e "$_lsha:.gitleaks.toml" 2>/dev/null; then
+      git show "$_lsha:.gitleaks.toml" > "$_tmp/repo.toml"
+      if ! grep -Eq '^[[:space:]]*useDefault[[:space:]]*=[[:space:]]*true' "$_tmp/repo.toml"; then
+        printf 'nova: secrets gate: .gitleaks.toml must extend the default rules ([extend] useDefault = true), so this push is refused.\n' >&2
+        _refuse bad-config; continue
+      fi
+      printf '[extend]\npath = "%s/repo.toml"\n' "$_tmp" > "$_cfg"
+    else
+      printf '[extend]\nuseDefault = true\n' > "$_cfg"
+    fi
+    cat >> "$_cfg" <<'POLICY'
+disabledRules = ["generic-api-key"]
+
+[[allowlists]]
+description = "test files, fixtures and mocks"
+paths = [
+  '''_test\.go$''',
+  '''_test\.dart$''',
+  '''_test\.py$''',
+  '''(^|/)test_[^/]*\.py$''',
+  '''\.(test|spec)\.[jt]sx?$''',
+  '''(^|/)testdata/''',
+  '''(^|/)(tests?|__tests__|integration_test)/''',
+  '''(^|/)fixtures?/''',
+  '''(^|/)(mocks?|__mocks__)/''',
+]
+
+[[allowlists]]
+description = "Podfile.lock checksums"
+targetRules = ["datadog-access-token"]
+paths = ['''(^|/)Podfile\.lock$''']
+POLICY
+    : > "$_tmp/ignore"
+    git show "$_lsha:.gitleaksignore" > "$_tmp/ignore" 2>/dev/null || : > "$_tmp/ignore"
+    "$_gl" git . --config "$_cfg" --gitleaks-ignore-path "$_tmp/ignore" \
+      --log-opts="$_lsha --not --remotes" --redact --verbose --no-banner --exit-code 3 >&2
+    _r=$?
+    if [ "$_r" = 3 ]; then
+      printf '\nnova: secrets gate: a commit in this push (%s) adds a secret, so the push is refused.\n' "$_lref" >&2
+      printf '      Rotate it if it is real. Rewrite the commits so no commit holds it, or, for a\n' >&2
+      printf '      false positive, add the Fingerprint above to .gitleaksignore and commit it.\n' >&2
+      printf '      https://github.com/nova-pay/required-workflows#secret-scan-gate\n' >&2
+      _refuse secret-found
+    elif [ "$_r" != 0 ]; then
+      printf 'nova: secrets gate: gitleaks failed (exit %s), so this push is refused.\n' "$_r" >&2
+      printf '      Upgrade it (`brew upgrade gitleaks`) or run it by hand to see why.\n' >&2
+      _refuse gitleaks-error
+    fi
+  done <<SECRETS_EOF
+$STDIN_BUF
+SECRETS_EOF
+  rm -rf "$_tmp"
+  [ "$_rc" = 0 ] || _summary
+  return "$_rc"
+}
+secrets_gate "${2:-}" || exit 1
+
+exit 0
