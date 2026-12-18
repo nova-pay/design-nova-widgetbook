@@ -17,7 +17,7 @@ jobs:
   # This job installs the minimum Flutter version and checks if the
   # dependencies are compatible with it.
   check-min-version:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     defaults:
       run:
         working-directory: ${{ inputs.working_directory }}
@@ -39,7 +39,7 @@ jobs:
         run: dart analyze lib
 
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     defaults:
       run:
         working-directory: ${{ inputs.working_directory }}
@@ -71,7 +71,7 @@ jobs:
           fi
 
   lint:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     defaults:
       run:
         working-directory: ${{ inputs.working_directory }}
@@ -101,7 +101,7 @@ jobs:
         run: dart analyze . --fatal-infos
 
   pana:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     defaults:
       run:
         working-directory: ${{ inputs.working_directory }}
@@ -139,7 +139,7 @@ jobs:
 
   publish:
     if: github.event_name == 'push' && contains(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     environment: pub.dev
 
     permissions:
